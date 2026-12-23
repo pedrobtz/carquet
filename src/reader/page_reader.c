@@ -2380,10 +2380,15 @@ static carquet_status_t load_next_page_mmap(
             CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to retain page data");
             return CARQUET_ERROR_OUT_OF_MEMORY;
         }
-        /* Fixup BYTE_ARRAY pointers to reference the retained copy */
+        /* Fixup BYTE_ARRAY pointers to reference the retained copy.
+         * qio patch: only the page's present values were decoded, densely;
+         * decoded_count counts levels, and the entries past the present ones
+         * are stale pointers from an earlier page. See .agents/VENDORED.md. */
         ptrdiff_t offset = retained - page_data;
         carquet_byte_array_t* ba = (carquet_byte_array_t*)reader->decoded_values;
-        for (int64_t i = 0; i < decoded_count; i++) {
+        int64_t present = reader->page_non_null_count;
+        if (present > decoded_count) present = decoded_count;
+        for (int64_t i = 0; i < present; i++) {
             if (ba[i].data) {
                 ba[i].data = ba[i].data + offset;
             }
@@ -2585,9 +2590,12 @@ static carquet_status_t load_next_page_fread(
             return CARQUET_ERROR_OUT_OF_MEMORY;
         }
 
+        /* qio patch: bound by the present values, as in the mmap path. */
         ptrdiff_t offset = retained - page_data;
         carquet_byte_array_t* ba = (carquet_byte_array_t*)reader->decoded_values;
-        for (int64_t i = 0; i < decoded_count; i++) {
+        int64_t present = reader->page_non_null_count;
+        if (present > decoded_count) present = decoded_count;
+        for (int64_t i = 0; i < present; i++) {
             if (ba[i].data) {
                 ba[i].data = ba[i].data + offset;
             }
