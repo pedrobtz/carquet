@@ -206,21 +206,35 @@ static carquet_status_t delta_decoder_read_mini_block(delta_decoder_t* dec) {
 
         dec->pos += packed_size;
     } else if (bit_width <= 64) {
-        /* Unpack 64-bit values (stored as little-endian bytes) */
-        int bytes_per_value = (bit_width + 7) / 8;
-        size_t packed_size = mini_block_size * bytes_per_value;
+        /* qio patch: widths 33-64 are bit-packed LSB-first like every other
+         * width (the format has one packing for all of them). Reading
+         * (bit_width + 7) / 8 whole bytes per value decoded only widths that
+         * are multiples of 8. See .agents/VENDORED.md. */
+        size_t packed_size = ((size_t)mini_block_size * (size_t)bit_width + 7) / 8;
         if (dec->pos + packed_size > dec->size) {
             return CARQUET_ERROR_DECODE;
         }
 
+        const uint8_t* packed = dec->data + dec->pos;
+        size_t bit = 0;
         for (int i = 0; i < mini_block_size; i++) {
             uint64_t val = 0;
-            for (int b = 0; b < bytes_per_value; b++) {
-                val |= (uint64_t)dec->data[dec->pos++] << (b * 8);
+            int got = 0;
+            while (got < bit_width) {
+                int offset = (int)(bit & 7);
+                int take = 8 - offset;
+                if (take > bit_width - got) take = bit_width - got;
+                uint64_t chunk = ((uint64_t)packed[bit >> 3] >> offset) &
+                                 (((uint64_t)1 << take) - 1);
+                val |= chunk << got;
+                got += take;
+                bit += (size_t)take;
             }
             /* Use unsigned addition to avoid overflow UB */
             dec->mini_block_values[i] = (int64_t)((uint64_t)dec->min_delta + val);
         }
+
+        dec->pos += packed_size;
     } else {
         return CARQUET_ERROR_DECODE;  /* bit_width > 64 is invalid */
     }
@@ -408,13 +422,9 @@ static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
         bit_widths[mb] = (uint8_t)bit_width_required(max_val);
         if (bit_widths[mb] > 0) {
             /* Calculate bytes needed for this mini-block */
-            if (bit_widths[mb] <= 32) {
-                /* Bitpacked: mini_block_size values * bit_width / 8 */
-                packed_bytes_needed += (size_t)mini_block_size * bit_widths[mb] / 8;
-            } else {
-                /* Byte-by-byte: mini_block_size values * bytes_per_value */
-                packed_bytes_needed += (size_t)mini_block_size * ((bit_widths[mb] + 7) / 8);
-            }
+            /* Bitpacked at every width: mini_block_size is a multiple of 8,
+             * so mini_block_size * bit_width / 8 is exact. */
+            packed_bytes_needed += (size_t)mini_block_size * bit_widths[mb] / 8;
         }
     }
 
@@ -453,21 +463,32 @@ static carquet_status_t delta_encoder_flush_block(delta_encoder_t* enc) {
             enc->pos += carquet_bitpack_32(to_pack, mini_block_size,
                                             bit_widths[mb], enc->data + enc->pos);
         } else {
-            /* For bit widths > 32, pack directly as bytes (little-endian) */
-            int bytes_per_value = (bit_widths[mb] + 7) / 8;
-            for (int i = start; i < end; i++) {
-                /* Use unsigned subtraction to avoid overflow UB */
-                uint64_t adjusted = (uint64_t)enc->deltas[i] - (uint64_t)min_delta;
-                for (int b = 0; b < bytes_per_value; b++) {
-                    enc->data[enc->pos++] = (uint8_t)(adjusted >> (b * 8));
+            /* qio patch: widths 33-64 are bit-packed LSB-first, as the
+             * format requires, rather than written as whole bytes per
+             * value. See .agents/VENDORED.md. */
+            int width = bit_widths[mb];
+            size_t packed_size = (size_t)mini_block_size * (size_t)width / 8;
+            uint8_t* packed = enc->data + enc->pos;
+            memset(packed, 0, packed_size);
+            size_t bit = 0;
+            for (int i = 0; i < mini_block_size; i++) {
+                /* Use unsigned subtraction to avoid overflow UB; the padding
+                 * past the last delta is zero. */
+                uint64_t adjusted = start + i < end
+                    ? (uint64_t)enc->deltas[start + i] - (uint64_t)min_delta
+                    : 0;
+                int put = 0;
+                while (put < width) {
+                    int offset = (int)(bit & 7);
+                    int take = 8 - offset;
+                    if (take > width - put) take = width - put;
+                    packed[bit >> 3] |= (uint8_t)(((adjusted >> put) &
+                                                   (((uint64_t)1 << take) - 1)) << offset);
+                    put += take;
+                    bit += (size_t)take;
                 }
             }
-            /* Pad with zeros */
-            for (int i = end - start; i < mini_block_size; i++) {
-                for (int b = 0; b < bytes_per_value; b++) {
-                    enc->data[enc->pos++] = 0;
-                }
-            }
+            enc->pos += packed_size;
         }
     }
 

@@ -347,6 +347,108 @@ static int test_delta_int64_timestamps(void) {
     return 0;
 }
 
+/* Mini-blocks wider than 32 bits are bit-packed LSB-first like any other
+ * width, not stored as whole bytes per value. Build a stream by hand with a
+ * bit-at-a-time reference packer, decode it, and require the encoder to
+ * write exactly the same bytes. */
+static void ref_pack_bits(uint8_t* out, size_t* bitpos, uint64_t v, int width) {
+    for (int b = 0; b < width; b++) {
+        if ((v >> b) & 1u) out[*bitpos >> 3] |= (uint8_t)(1u << (*bitpos & 7));
+        (*bitpos)++;
+    }
+}
+
+static size_t ref_uleb(uint8_t* out, uint64_t v) {
+    size_t n = 0;
+    do {
+        uint8_t byte = v & 0x7F;
+        v >>= 7;
+        if (v) byte |= 0x80;
+        out[n++] = byte;
+    } while (v);
+    return n;
+}
+
+static int test_delta_int64_wide_bit_widths(void) {
+    for (int width = 33; width <= 64; width++) {
+        uint64_t mask = width == 64 ? ~(uint64_t)0 : (((uint64_t)1 << width) - 1);
+        uint64_t deltas[128];
+        for (int i = 0; i < 128; i++) {
+            /* Every mini-block holds a zero delta and one with the top bit
+             * of the width set, so the encoder picks min_delta 0 and this
+             * width for all four. */
+            uint64_t d = ((uint64_t)i * 0x9E3779B97F4A7C15ULL) & mask;
+            if (i % 32 == 0) d = 0;
+            if (i % 32 == 1) d = mask;
+            deltas[i] = d;
+        }
+
+        uint8_t expected[8192];
+        memset(expected, 0, sizeof(expected));
+        size_t n = 0;
+        n += ref_uleb(expected + n, 128);   /* block size */
+        n += ref_uleb(expected + n, 4);     /* mini-blocks */
+        n += ref_uleb(expected + n, 129);   /* total values */
+        n += ref_uleb(expected + n, 0);     /* first value, zigzag */
+        n += ref_uleb(expected + n, 0);     /* min delta, zigzag */
+        for (int mb = 0; mb < 4; mb++) expected[n++] = (uint8_t)width;
+        size_t bitpos = 0;
+        for (int i = 0; i < 128; i++) ref_pack_bits(expected + n, &bitpos, deltas[i], width);
+        n += bitpos / 8;
+
+        int64_t values[129];
+        uint64_t acc = 0;
+        values[0] = 0;
+        for (int i = 0; i < 128; i++) {
+            acc += deltas[i];
+            values[i + 1] = (int64_t)acc;
+        }
+
+        int64_t decoded[129];
+        size_t consumed = 0;
+        if (carquet_delta_decode_int64(expected, n, decoded, 129, &consumed) != CARQUET_OK) {
+            printf("  [DEBUG] width %d: decode failed\n", width);
+            TEST_FAIL("delta_int64_wide_bit_widths", "decode failed");
+        }
+        for (int i = 0; i < 129; i++) {
+            if (decoded[i] != values[i]) {
+                printf("  [DEBUG] width %d: value %d is %lld, expected %lld\n", width, i,
+                       (long long)decoded[i], (long long)values[i]);
+                TEST_FAIL("delta_int64_wide_bit_widths", "decoded value mismatch");
+            }
+        }
+
+        /* At width 64 the deltas span the signed range, so the encoder picks
+         * a negative min_delta and a different (equally legal) stream; check
+         * the byte layout below that and the round trip at 64. */
+        uint8_t encoded[8192];
+        size_t written = 0;
+        if (carquet_delta_encode_int64(values, 129, encoded, sizeof(encoded), &written) != CARQUET_OK) {
+            printf("  [DEBUG] width %d: encode failed\n", width);
+            TEST_FAIL("delta_int64_wide_bit_widths", "encode failed");
+        }
+        if (width < 64) {
+            if (written != n || memcmp(encoded, expected, n) != 0) {
+                printf("  [DEBUG] width %d: encoder wrote %zu bytes, expected %zu\n",
+                       width, written, n);
+                TEST_FAIL("delta_int64_wide_bit_widths", "encoded bytes mismatch");
+            }
+        }
+        if (carquet_delta_decode_int64(encoded, written, decoded, 129, &consumed) != CARQUET_OK) {
+            TEST_FAIL("delta_int64_wide_bit_widths", "round-trip decode failed");
+        }
+        for (int i = 0; i < 129; i++) {
+            if (decoded[i] != values[i]) {
+                printf("  [DEBUG] width %d: round trip value %d differs\n", width, i);
+                TEST_FAIL("delta_int64_wide_bit_widths", "round-trip mismatch");
+            }
+        }
+    }
+
+    TEST_PASS("delta_int64_wide_bit_widths");
+    return 0;
+}
+
 static int test_delta_single_value(void) {
     int32_t input[] = {42};
 
@@ -840,6 +942,7 @@ int main(void) {
     failures += test_delta_int64_sequential();
     failures += test_delta_int64_timestamps();
     failures += test_delta_single_value();
+    failures += test_delta_int64_wide_bit_widths();
 
     printf("\n--- Dictionary Encoding Tests ---\n");
     failures += test_dictionary_int32_unique();
