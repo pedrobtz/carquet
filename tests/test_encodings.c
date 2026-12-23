@@ -285,6 +285,45 @@ static int test_rle_levels(void) {
     return 0;
 }
 
+/* An RLE run stores its value in ceil(bit_width / 8) bytes, so the bits above
+ * the width are representable but invalid. Masking them away turned a
+ * corrupt definition level of 7 at width 2 into a valid 3; the run must be
+ * reported instead. */
+static int test_rle_run_value_above_bit_width(void) {
+    /* Header 100 << 1 = 200 (varint C8 01): an RLE run of 100. */
+    const uint8_t width2_value7[] = {0xC8, 0x01, 0x07};
+    const uint8_t width1_value3[] = {0xC8, 0x01, 0x03};
+    const uint8_t width2_value3[] = {0xC8, 0x01, 0x03};
+    int16_t levels[100];
+    uint32_t values[100];
+
+    if (carquet_rle_decode_levels(width2_value7, sizeof(width2_value7), 2,
+                                  levels, 100) == 100) {
+        TEST_FAIL("rle_run_value_above_bit_width", "levels: width 2, value 7 accepted");
+    }
+    if (carquet_rle_decode_levels(width1_value3, sizeof(width1_value3), 1,
+                                  levels, 100) == 100) {
+        TEST_FAIL("rle_run_value_above_bit_width", "levels: width 1, value 3 accepted");
+    }
+    if (carquet_rle_decode_all(width2_value7, sizeof(width2_value7), 2,
+                               values, 100) == 100) {
+        TEST_FAIL("rle_run_value_above_bit_width", "decoder: width 2, value 7 accepted");
+    }
+
+    /* The largest value the width holds still decodes. */
+    if (carquet_rle_decode_levels(width2_value3, sizeof(width2_value3), 2,
+                                  levels, 100) != 100 || levels[99] != 3) {
+        TEST_FAIL("rle_run_value_above_bit_width", "levels: width 2, value 3 rejected");
+    }
+    if (carquet_rle_decode_all(width2_value3, sizeof(width2_value3), 2,
+                               values, 100) != 100 || values[99] != 3) {
+        TEST_FAIL("rle_run_value_above_bit_width", "decoder: width 2, value 3 rejected");
+    }
+
+    TEST_PASS("rle_run_value_above_bit_width");
+    return 0;
+}
+
 /* ============================================================================
  * Main
  * ============================================================================
@@ -307,6 +346,7 @@ int main(void) {
     failures += test_rle_alternating();
     failures += test_rle_decoder_skip();
     failures += test_rle_levels();
+    failures += test_rle_run_value_above_bit_width();
 
     printf("\n");
     if (failures == 0) {

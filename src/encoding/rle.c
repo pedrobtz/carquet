@@ -75,7 +75,13 @@ static bool start_new_run(carquet_rle_decoder_t* dec) {
         for (int i = 0; i < value_bytes; i++) {
             dec->rle_value |= (uint32_t)dec->data[dec->pos++] << (i * 8);
         }
-        dec->rle_value &= dec->value_mask;
+        /* qio patch: a value with bits above the width is corrupt, not a
+         * value to mask into range; masking turned an out-of-range level
+         * into a valid one. See .agents/VENDORED.md. */
+        if (dec->rle_value & ~dec->value_mask) {
+            dec->status = CARQUET_ERROR_INVALID_RLE;
+            return false;
+        }
 
     } else {
         /* Bit-packed run */
@@ -593,7 +599,9 @@ int64_t carquet_rle_decode_levels(
             for (int i = 0; i < value_bytes; i++) {
                 rle_value |= (uint32_t)input[pos++] << (i * 8);
             }
-            rle_value &= value_mask;
+            /* qio patch: refuse, rather than mask, a run value with bits
+             * above the width (see start_new_run). */
+            if (rle_value & ~value_mask) return -1;
             int16_t val16 = (int16_t)rle_value;
 
             /* Fill output in bulk */
